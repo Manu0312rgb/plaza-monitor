@@ -1,0 +1,143 @@
+name: Plaza monitor
+
+# Triggered every hour by an external cron service calling the workflow_dispatch API
+# (POST /repos/Manu0312rgb/plaza-monitor/actions/workflows/monitor.yml/dispatches with {"ref":"main"}).
+# Inputs not sent by that call fall back to the defaults below.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test run: log in and send listings to Telegram, but do NOT click Reply"
+        type: boolean
+        default: false
+      loop_minutes:
+        description: "Minutes to stay logged in and keep refreshing (0 = single scan; external cron uses the default, 58)"
+        type: string
+        default: "58"
+      reset_failed:
+        description: "One-off: forget listings marked failed so they are retried"
+        type: boolean
+        default: false
+      debug_empty:
+        description: "Save a screenshot/diagnostics when the list is empty (manual tests only)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: plaza-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Get Playwright version
+        id: pw-version
+        run: echo "version=$(pip show playwright | grep ^Version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browser
+        id: pw-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+
+      - name: Install Chromium headless shell (cache miss only)
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: |
+          for attempt in 1 2; do
+            if playwright install --only-shell chromium; then exit 0; fi
+            echo "playwright install attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not download Playwright Chromium; runtime will fall back to system Chrome"
+
+      - name: Install Chromium system libraries (only if needed)
+        run: |
+          smoke_test() {
+            python -c '
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              p.chromium.launch(headless=True).close()
+          '
+          }
+          if smoke_test 2>/dev/null; then
+            echo "Playwright Chromium launches cleanly; skipping install-deps."
+            exit 0
+          fi
+          echo "Chromium smoke test failed; installing system libraries..."
+          for attempt in 1 2; do
+            if DEBIAN_FRONTEND=noninteractive timeout 90 playwright install-deps chromium; then
+              if smoke_test; then exit 0; fi
+            fi
+            echo "install-deps attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::warning::Could not install system libraries after 2 attempts; runtime will fall back to system Chrome"
+          exit 0
+
+      - name: Resolve loop length
+        env:
+          INPUT_LOOP: ${{ inputs.loop_minutes }}
+        run: echo "PLAZA_LOOP_MINUTES=${INPUT_LOOP:-58}" >> "$GITHUB_ENV"
+
+      - name: Log in, scan Plaza listings, reply
+        env:
+          PLAZA_USERNAME: ${{ secrets.PLAZA_USERNAME }}
+          PLAZA_PASSWORD: ${{ secrets.PLAZA_PASSWORD }}
+          PLAZA_TELEGRAM_BOT_TOKEN: ${{ secrets.PLAZA_TELEGRAM_BOT_TOKEN }}
+          PLAZA_TELEGRAM_CHAT_ID: ${{ secrets.PLAZA_TELEGRAM_CHAT_ID }}
+          PLAZA_POLL_SECONDS: "16"
+          PLAZA_POLL_JITTER_SECONDS: "1"
+          PLAZA_HEADLESS: "1"
+          PLAZA_AUTO_RESPOND: ${{ inputs.dry_run == true && '0' || '1' }}
+          PLAZA_RESET_FAILED: ${{ inputs.reset_failed == true && '1' || '0' }}
+          PLAZA_DEBUG_EMPTY: ${{ inputs.debug_empty == true && '1' || '0' }}
+          PLAZA_MAX_RESPONSES: "5"
+        run: python plaza_monitor.py
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "plaza-bot"
+          git config user.email "plaza-bot@users.noreply.github.com"
+          if [ -f plaza_seen.sqlite3 ]; then
+            git add plaza_seen.sqlite3
+            if ! git diff --cached --quiet; then
+              git commit -m "Update plaza state"
+              for attempt in 1 2 3; do
+                if git pull --rebase -q && git push; then exit 0; fi
+                echo "git push attempt $attempt failed; retrying in 5s"
+                sleep 5
+              done
+              exit 1
+            fi
+          fi
+
+      - name: Attach log to debug artifacts
+        if: always()
+        run: |
+          if [ -d debug ] && [ -n "$(ls -A debug 2>/dev/null)" ] && [ -f plaza_monitor.log ]; then
+            cp plaza_monitor.log debug/plaza_monitor.log
+          fi
+
+      - name: Upload debug files
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore

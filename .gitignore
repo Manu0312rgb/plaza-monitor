@@ -1,0 +1,6 @@
+.venv/
+plaza_profile/
+debug/
+*.log
+__pycache__/
+plaza_session.json
