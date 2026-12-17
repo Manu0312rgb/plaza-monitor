@@ -104,9 +104,13 @@ HEADER_LOGGED_IN_SELECTOR = (
 )
 RESPOND_LABEL = r"^\s*(?:reply|respond|reageer|reageren|apply)\s*$"
 DELETE_LABEL = (
-    r"^\s*(?:(?:delete|remove|cancel|withdraw)\s+(?:response|reply|reaction|my\s+(?:response|reply|reaction))|"
+    r"^\s*(?:(?:delete|remove|cancel|withdraw)\s+(?:my\s+)?(?:comment|response|reply|reaction|application)|"
     r"(?:verwijder|annuleer|trek)\s+reactie(?:\s+in)?|"
     r"reactie\s+(?:verwijderen|annuleren|intrekken))\s*$"
+)
+UNSAFE_DELETE_RE = re.compile(
+    r"\b(?:delete|remove|cancel|withdraw|verwijder|verwijderen|intrek|intrekken|annuleer|annuleren)\b",
+    re.IGNORECASE,
 )
 CONFIRM_LABEL = (
     r"^\s*(?:confirm|bevestig|bevestigen|send\s+(?:reply|response)|verstuur(?:\s+reactie)?|"
@@ -114,11 +118,19 @@ CONFIRM_LABEL = (
 )
 ALREADY_RESPONDED_RE = re.compile(
     r"\b(?:you\s+have\s+(?:already\s+)?(?:replied|responded)|"
+    r"you\s+(?:responded|replied)\.?|"
     r"your\s+(?:reply|response|reaction)\s+has\s+been\s+(?:sent|placed|submitted|saved|received)|"
     r"(?:u\s+heeft|je\s+hebt)\s+al\s+gereageerd|"
     r"(?:uw|je)\s+reactie\s+is\s+(?:geplaatst|verstuurd|ontvangen))\b",
     re.IGNORECASE,
 )
+DUPLICATE_RESPONSE_SELECTOR = '[ng-translate="error_winkel-reactie-dubbel"]'
+DUPLICATE_RESPONSE_RE = re.compile(
+    r"(?:cannot\s+respond\s+to\s+the\s+same\s+property\s+twice|"
+    r"niet\s+twee\s+keer\s+op\s+(?:dezelfde|hetzelfde))",
+    re.IGNORECASE,
+)
+WARNING_MESSAGE_SELECTOR = '.warning-message .message, .warning-message'
 CLOSE_LABEL = r"^\s*(?:close|sluiten|sluit|ok|okay|got\s*it|begrepen|understood|×|x)\s*$"
 COOKIE_DISMISS_LABEL = (
     r"^(?:allow\s+all|alles\s+toestaan|alle\s+cookies\s+toestaan|"
@@ -192,7 +204,7 @@ USE_SESSION = REUSE_SESSION and (bool(SESSION_KEY) or os.getenv("GITHUB_ACTIONS"
 DB_PATH = Path("plaza_seen.sqlite3")
 DEBUG_DIR = Path("debug")
 
-DONE_STATUSES = {"responded", "already_responded"}
+DONE_STATUSES = {"responded", "already_responded", "blocked_cannot_respond"}
 _notified_this_process = set()  # avoids repeating the same Telegram message on every refresh in loop mode
 
 logging.basicConfig(
@@ -307,7 +319,7 @@ def has_done_slug(slug):
     with _connect() as con:
         row = con.execute(
             "SELECT status FROM offers WHERE (url LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\') "
-            "AND status IN ('responded', 'already_responded') LIMIT 1",
+            "AND status IN ('responded', 'already_responded', 'blocked_cannot_respond') LIMIT 1",
             (f"%/{escaped}", f"%/{escaped}/"),
         ).fetchone()
     return bool(row)
@@ -1163,6 +1175,46 @@ async def _is_element_disabled(locator):
         return False
 
 
+async def _element_label(locator):
+    """Return normalized visible label from value, inner_text, or aria-label."""
+    for getter in (
+        lambda: locator.get_attribute("value"),
+        lambda: locator.inner_text(),
+        lambda: locator.get_attribute("aria-label"),
+    ):
+        try:
+            raw = await getter()
+        except Exception:
+            raw = None
+        if raw:
+            cleaned = re.sub(r"\s+", " ", raw).strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
+async def _extract_warning_message(page, locs):
+    """Inspect #object-details-reageren for Plaza warning banners."""
+    try:
+        if await locs["duplicate_banner"].is_visible():
+            raw = await locs["duplicate_banner"].inner_text(timeout=1500)
+            text = re.sub(r"\s+", " ", raw or "").strip()
+            return "duplicate_response", text[:240]
+    except Exception:
+        pass
+    try:
+        if await locs["warning_msg"].is_visible():
+            raw = await locs["warning_msg"].inner_text(timeout=1500)
+            text = re.sub(r"\s+", " ", raw or "").strip()
+            if text:
+                if DUPLICATE_RESPONSE_RE.search(text):
+                    return "duplicate_response", text[:240]
+                return "cannot_respond", text[:240]
+    except Exception:
+        pass
+    return None, ""
+
+
 def _respond_locators(page):
     reageer_section = page.locator(REAGEER_SECTION_SELECTOR)
     respond_re = re.compile(RESPOND_LABEL, re.IGNORECASE)
@@ -1180,36 +1232,99 @@ def _respond_locators(page):
         .or_(
             reageer_section.locator(
                 '.verwijder-reactie-button, [ng-click*="verwijderReactie" i], '
-                '[ng-click*="deleteReactie" i], [ng-click*="cancelReactie" i]'
+                '[ng-click*="deleteReactie" i], [ng-click*="cancelReactie" i], '
+                '[ng-click*="deleteComment" i], input[value*="delete" i], '
+                'input[value*="verwijder" i], input[value*="intrek" i]'
             )
         )
         .or_(reageer_section.get_by_text(ALREADY_RESPONDED_RE))
     )
+    add_reactie_loc = page.locator(ADD_REACTIE_BUTTON_SELECTOR).and_(
+        page.get_by_role("button", name=respond_re)
+    )
+    delete_any = visible(page, delete_loc).first
+    duplicate_banner = visible(
+        page,
+        reageer_section.locator(DUPLICATE_RESPONSE_SELECTOR)
+        .or_(reageer_section.get_by_text(DUPLICATE_RESPONSE_RE))
+        .or_(page.locator(DUPLICATE_RESPONSE_SELECTOR)),
+    ).first
+    warning_msg = visible(page, reageer_section.locator(WARNING_MESSAGE_SELECTOR)).first
     return {
         "reageer_section_vis": visible(page, reageer_section).first,
-        "add_reactie_btn": visible(page, page.locator(ADD_REACTIE_BUTTON_SELECTOR)).first,
+        "add_reactie_btn": visible(page, add_reactie_loc).first,
         "section_respond": visible(page, interactive_locator(reageer_section, RESPOND_LABEL)).first,
         "all_respond": visible(page, respond_inter),
         "jump_respond": visible(page, respond_inter.filter(has=jump_icon).or_(jump_anchor)),
         "non_jump_respond": visible(page, non_jump_inter),
-        "delete_any": visible(page, delete_loc).first,
+        "delete_any": delete_any,
+        "duplicate_banner": duplicate_banner,
+        "warning_msg": warning_msg,
+        "confirm_any": delete_any.or_(duplicate_banner).first,
     }
 
 
 async def _pick_respond_target(locs):
-    if await locs["add_reactie_btn"].is_visible():
-        return locs["add_reactie_btn"], "add_reactie"
-    if await locs["section_respond"].is_visible():
-        return locs["section_respond"], "reageer_section"
+    respond_re = re.compile(RESPOND_LABEL, re.IGNORECASE)
+
+    async def _check_candidate(cand):
+        if not await cand.is_visible():
+            return "not_visible", ""
+        label = await _element_label(cand)
+        if UNSAFE_DELETE_RE.search(label):
+            return "unsafe_delete", label
+        if not respond_re.match(label):
+            return "mismatch", label
+        return "ok", label
+
+    for key, kind in (("add_reactie_btn", "add_reactie"), ("section_respond", "reageer_section")):
+        status, _ = await _check_candidate(locs[key])
+        if status == "unsafe_delete":
+            return None, "delete_detected"
+        if status == "ok":
+            return locs[key], kind
+
     if await locs["reageer_section_vis"].is_visible():
+        sec_btns = locs["reageer_section_vis"].locator(
+            'button, input[type="submit"], input[type="button"], [role="button"]'
+        )
+        try:
+            sec_count = await sec_btns.count()
+        except Exception:
+            sec_count = 0
+        for idx in range(sec_count):
+            cand = sec_btns.nth(idx)
+            try:
+                if not await cand.is_visible():
+                    continue
+                label = await _element_label(cand)
+                if UNSAFE_DELETE_RE.search(label):
+                    return None, "delete_detected"
+            except Exception:
+                continue
         return None, "section_without_button"
+
     non_jump_count = await locs["non_jump_respond"].count()
-    if non_jump_count >= 2:
-        return locs["non_jump_respond"].last, "fallback_last"
-    if non_jump_count == 1:
-        return locs["non_jump_respond"].first, "fallback_single"
-    if await locs["jump_respond"].first.is_visible():
-        return locs["jump_respond"].first, "jump_only"
+    if non_jump_count > 0:
+        indices = range(non_jump_count - 1, -1, -1)
+        kind = "fallback_last" if non_jump_count >= 2 else "fallback_single"
+        for idx in indices:
+            cand = locs["non_jump_respond"].nth(idx)
+            status, _ = await _check_candidate(cand)
+            if status == "unsafe_delete":
+                return None, "delete_detected"
+            if status == "ok":
+                return cand, kind
+
+    jump_count = await locs["jump_respond"].count()
+    for idx in range(jump_count):
+        cand = locs["jump_respond"].nth(idx)
+        status, _ = await _check_candidate(cand)
+        if status == "unsafe_delete":
+            return None, "delete_detected"
+        if status == "ok":
+            return cand, "jump_only"
+
     return None, "none"
 
 
@@ -1236,10 +1351,10 @@ async def _find_confirm_dialog_button(page):
         try:
             if not await cand.is_visible():
                 continue
-            label = ((await cand.inner_text()) or (await cand.get_attribute("value")) or "").strip()
+            label = await _element_label(cand)
             if not label:
                 continue
-            if delete_re.match(label) or close_re.match(label):
+            if UNSAFE_DELETE_RE.search(label) or delete_re.match(label) or close_re.match(label):
                 continue
             if confirm_re.match(label):
                 return cand
@@ -1253,7 +1368,7 @@ async def _wait_for_second_step_respond(
 ):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if await locs["delete_any"].is_visible():
+        if await locs["confirm_any"].is_visible():
             return None, None
         if await is_logged_out(page, timeout=0):
             return None, "logged_out"
@@ -1276,7 +1391,7 @@ async def _wait_for_second_step_respond(
                     pass
                 await settle(page, timeout=3000)
                 ready = (
-                    locs["delete_any"]
+                    locs["confirm_any"]
                     .or_(locs["add_reactie_btn"])
                     .or_(locs["section_respond"])
                     .or_(locs["non_jump_respond"].first)
@@ -1285,7 +1400,7 @@ async def _wait_for_second_step_respond(
                     await ready.wait_for(state="visible", timeout=3000)
                 except PlaywrightTimeoutError:
                     pass
-                if await locs["delete_any"].is_visible():
+                if await locs["confirm_any"].is_visible():
                     return None, None
                 if await is_logged_out(page, timeout=0):
                     return None, "logged_out"
@@ -1293,21 +1408,76 @@ async def _wait_for_second_step_respond(
                 if confirm_btn is not None:
                     return confirm_btn, "url_change_confirm_dialog"
                 el, kind = await _pick_respond_target(locs)
-                if el is not None and kind not in ("none", "section_without_button", "jump_only"):
+                if el is not None and kind not in ("none", "delete_detected", "section_without_button", "jump_only"):
                     return el, f"url_change_{kind}"
                 return None, None
         await asyncio.sleep(0.1)
     return None, None
 
 
+async def _handle_missing_respond_button(page, locs, item, row):
+    if await is_logged_out(page, timeout=2000):
+        log.warning("Session logged out on listing page: %s", item["url"])
+        return "logged_out", False
+    if await locs["confirm_any"].is_visible():
+        log.info("Already responded: %s", item["url"])
+        return "already_responded", False
+
+    warn_kind, warn_text = await _extract_warning_message(page, locs)
+    if warn_kind == "duplicate_response":
+        log.info("Already responded (pending confirmation banner): %s", item["url"])
+        return "already_responded", False
+    if warn_kind == "cannot_respond":
+        log.info("Blocked by Plaza warning on %s: %s", item["url"], warn_text)
+        if (not row or not row["notified"]) and item["key"] not in _notified_this_process:
+            await notify(
+                f"🏠 New listing (manual action needed)\n"
+                f"{item['title']}\n"
+                f"{item['url']}\n\n"
+                f"⚠️ {warn_text}\n"
+                f"Check Plaza (or delete an existing response) if you prefer this one."
+            )
+            _notified_this_process.add(item["key"])
+            if AUTO_RESPOND:
+                save_offer(item, notified=1)
+        if not AUTO_RESPOND:
+            return None, False
+        return "blocked_cannot_respond", False
+
+    if not AUTO_RESPOND:
+        log.warning("Dry run: no Reply button found on %s", item["url"])
+        await _notify_new_listing_once(item, row, save_notified=False)
+        return None, False  # dry run: nothing recorded
+    await _notify_new_listing_once(item, row)
+    await save_debug(page, reason="no_respond_button")
+    await notify(f"⚠️ No Reply button found (closed, not eligible, or layout changed):\n{item['url']}")
+    return "failed", False
+
+
+async def _verify_safe_click_target(page, el, allowed_re, item, row):
+    label = await _element_label(el)
+    if UNSAFE_DELETE_RE.search(label):
+        log.warning("Refusing to click unsafe delete/cancel button %r on %s", label, item["url"])
+        return "already_responded"
+    if not allowed_re.match(label):
+        log.warning("Refusing to click unexpected button %r on %s", label, item["url"])
+        await _notify_new_listing_once(item, row)
+        await save_debug(page, reason="unexpected_button_label")
+        await notify(f"⚠️ Unexpected button label {label!r} (refused click):\n{item['url']}")
+        return "failed"
+    return "ok"
+
+
 async def respond_on_listing(page, item, row):
     locs = _respond_locators(page)
-    delete_any = locs["delete_any"]
+    confirm_any = locs["confirm_any"]
     actionable_ready = (
-        delete_any
+        confirm_any
         .or_(locs["add_reactie_btn"])
         .or_(locs["section_respond"])
         .or_(locs["non_jump_respond"].first)
+        .or_(locs["duplicate_banner"])
+        .or_(locs["warning_msg"])
     ).first
     initial_ready = (
         actionable_ready
@@ -1324,7 +1494,7 @@ async def respond_on_listing(page, item, row):
         log.warning("Session logged out on listing page: %s", item["url"])
         return "logged_out", False
 
-    if await delete_any.is_visible():
+    if await confirm_any.is_visible():
         log.info("Already responded: %s", item["url"])
         return "already_responded", False
 
@@ -1338,42 +1508,42 @@ async def respond_on_listing(page, item, row):
         if await is_logged_out(page, timeout=200):
             log.warning("Session logged out on listing page: %s", item["url"])
             return "logged_out", False
-        if await delete_any.is_visible():
+        if await confirm_any.is_visible():
             log.info("Already responded: %s", item["url"])
             return "already_responded", False
         respond_el, target_kind = await _pick_respond_target(locs)
 
     if target_kind == "section_without_button":
         try:
-            await delete_any.or_(locs["add_reactie_btn"]).or_(locs["section_respond"]).first.wait_for(
-                state="visible", timeout=2500
-            )
+            await (
+                confirm_any
+                .or_(locs["add_reactie_btn"])
+                .or_(locs["section_respond"])
+                .or_(locs["warning_msg"])
+            ).first.wait_for(state="visible", timeout=2500)
         except PlaywrightTimeoutError:
             pass
         if await is_logged_out(page, timeout=200):
             log.warning("Session logged out on listing page: %s", item["url"])
             return "logged_out", False
-        if await delete_any.is_visible():
+        if await confirm_any.is_visible():
             log.info("Already responded: %s", item["url"])
             return "already_responded", False
         respond_el, target_kind = await _pick_respond_target(locs)
 
+    if target_kind == "delete_detected":
+        log.info("Already responded (delete control detected): %s", item["url"])
+        return "already_responded", False
+
     if respond_el is None or not await respond_el.is_visible():
-        if await is_logged_out(page, timeout=2000):
-            log.warning("Session logged out on listing page: %s", item["url"])
-            return "logged_out", False
-        if not AUTO_RESPOND:
-            log.warning("Dry run: no Reply button found on %s", item["url"])
-            await _notify_new_listing_once(item, row, save_notified=False)
-            return None, False  # dry run: nothing recorded
-        await _notify_new_listing_once(item, row)
-        await save_debug(page, reason="no_respond_button")
-        await notify(f"⚠️ No Reply button found (closed, not eligible, or layout changed):\n{item['url']}")
-        return "failed", False
+        return await _handle_missing_respond_button(page, locs, item, row)
 
     if not AUTO_RESPOND:
         await _notify_new_listing_once(item, row, save_notified=False)
         return None, False  # dry run: nothing recorded, will be handled by a real run
+
+    respond_re = re.compile(RESPOND_LABEL, re.IGNORECASE)
+    confirm_re = re.compile(CONFIRM_LABEL, re.IGNORECASE)
 
     if target_kind == "jump_only":
         if await _is_element_disabled(respond_el):
@@ -1381,6 +1551,9 @@ async def respond_on_listing(page, item, row):
             await save_debug(page, reason="respond_disabled")
             await notify(f"⚠️ Reply button is disabled (not eligible or response limit reached):\n{item['url']}")
             return "failed", False
+        guard = await _verify_safe_click_target(page, respond_el, respond_re, item, row)
+        if guard != "ok":
+            return guard, False
         await respond_el.click(timeout=8000)
         log.info("Clicked jump-to-Reply link: %s", item["url"])
         try:
@@ -1390,30 +1563,31 @@ async def respond_on_listing(page, item, row):
         if await is_logged_out(page, timeout=200):
             log.warning("Session logged out on listing page: %s", item["url"])
             return "logged_out", False
-        if await delete_any.is_visible():
+        if await confirm_any.is_visible():
             await _notify_new_listing_once(item, row)
             await close_popup(page)
             await notify(f"✅ Responded: {item['title']}\n{item['url']}")
             return "responded", True
         respond_el, target_kind = await _pick_respond_target(locs)
+        if target_kind == "delete_detected":
+            log.info("Already responded (delete control detected): %s", item["url"])
+            return "already_responded", False
         if (
             target_kind in ("none", "section_without_button", "jump_only")
             or respond_el is None
             or not await respond_el.is_visible()
         ):
-            if await is_logged_out(page, timeout=2000):
-                log.warning("Session logged out on listing page: %s", item["url"])
-                return "logged_out", False
-            await _notify_new_listing_once(item, row)
-            await save_debug(page, reason="no_respond_button")
-            await notify(f"⚠️ No Reply button found (closed, not eligible, or layout changed):\n{item['url']}")
-            return "failed", False
+            return await _handle_missing_respond_button(page, locs, item, row)
 
     if await _is_element_disabled(respond_el):
         await _notify_new_listing_once(item, row)
         await save_debug(page, reason="respond_disabled")
         await notify(f"⚠️ Reply button is disabled (not eligible or response limit reached):\n{item['url']}")
         return "failed", False
+
+    guard = await _verify_safe_click_target(page, respond_el, respond_re, item, row)
+    if guard != "ok":
+        return guard, False
 
     before_url = page.url
     check_two_step = target_kind in ("fallback_single", "fallback_last")
@@ -1445,6 +1619,9 @@ async def respond_on_listing(page, item, row):
                 f"⚠️ Reply button is disabled (not eligible or response limit reached):\n{item['url']}"
             )
             return "failed", False
+        guard = await _verify_safe_click_target(page, second_el, confirm_re, item, row)
+        if guard != "ok":
+            return guard, False
         await second_el.click(timeout=8000)
         log.info("Clicked second-step/confirm Reply (%s): %s", second_kind, item["url"])
 
@@ -1452,7 +1629,7 @@ async def respond_on_listing(page, item, row):
     await close_popup(page)
 
     try:
-        await delete_any.wait_for(state="visible", timeout=15000)
+        await confirm_any.wait_for(state="visible", timeout=15000)
     except PlaywrightTimeoutError:
         if await is_logged_out(page, timeout=300):
             log.warning("Session logged out while confirming reply: %s", item["url"])
@@ -1464,7 +1641,7 @@ async def respond_on_listing(page, item, row):
             log.warning("Session logged out after reload confirmation: %s", item["url"])
             return "logged_out", False
         try:
-            await delete_any.wait_for(state="visible", timeout=10000)
+            await confirm_any.wait_for(state="visible", timeout=10000)
         except PlaywrightTimeoutError:
             await save_debug(page, reason="respond_unconfirmed")
             await notify(f"❌ Reply clicked but could not confirm it worked:\n{item['url']}")

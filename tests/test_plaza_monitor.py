@@ -293,17 +293,88 @@ class MockPlazaServer:
                         '}</script>'
                     )
 
+                    delete_script = (
+                        '<script>function doDeleteComment(e){'
+                        'e.preventDefault();'
+                        f'fetch("/api/delete_comment", {{method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify({{slug: {slug_js}}})}});'
+                        'return false;'
+                        '}</script>'
+                    )
                     if state == "already_replied_delete_response":
                         controls = '<section id="object-details-reageren"><h2>Reply</h2><button>Delete response</button></section>'
                     elif state == "already_replied_cancel_reply":
                         controls = '<section id="object-details-reageren"><h2>Reply</h2><button>Cancel reply</button></section>'
                     elif state == "already_replied_verwijder_reactie":
                         controls = '<section id="object-details-reageren"><h2>Reply</h2><button>Verwijder reactie</button></section>'
+                    elif state == "already_replied_delete_comment":
+                        controls = (
+                            '<section id="object-details-reageren"><h2>Reply</h2><div reageer-form="">'
+                            '<form name="reactForm" onsubmit="return doDeleteComment(event)">'
+                            '<input type="submit" class="reageer-button ng-scope" value="Delete comment">'
+                            '</form></div></section>'
+                            + delete_script
+                        )
+                    elif state == "already_replied_unknown_delete_wording":
+                        controls = (
+                            '<section id="object-details-reageren"><h2>Reply</h2><div reageer-form="">'
+                            '<form name="reactForm" onsubmit="return doDeleteComment(event)">'
+                            '<input type="submit" class="reageer-button ng-scope" value="Delete my entry">'
+                            '</form></div></section>'
+                            + delete_script
+                        )
                     elif state == "already_replied_text_only":
                         controls = (
                             '<section id="object-details-reageren"><h2>Reply</h2>'
                             '<p>You have already replied to this living place.</p></section>'
                         )
+                    elif state == "already_pending_duplicate_banner":
+                        controls = (
+                            f"{subnav_html}"
+                            '<section id="object-details-reageren"><h2>Reply</h2>'
+                            '<div class="warning-message ng-scope"><span class="icon-br_uitroepteken"></span>'
+                            '<span class="message ng-scope" ng-translate="error_winkel-reactie-dubbel">'
+                            'Responding is not possible because you cannot respond to the same property twice'
+                            '</span></div></section>'
+                        )
+                    elif state == "blocked_max_responses_warning":
+                        controls = (
+                            f"{subnav_html}"
+                            '<section id="object-details-reageren"><h2>Reply</h2>'
+                            '<div class="warning-message ng-scope"><span class="icon-br_uitroepteken"></span>'
+                            '<span class="message ng-scope" ng-translate="error_winkel-reactie-max">'
+                            'Responding is not possible because you have reached the maximum number of responses'
+                            '</span></div></section>'
+                        )
+                    elif state == "reply_then_pending_duplicate_banner":
+                        controls = f"""
+                        {subnav_html}
+                        <section id="object-details-reageren">
+                          <h2>Reply</h2>
+                          <div id="react-host" reageer-form="">
+                            <form name="reactForm" onsubmit="return doReplyPendingDup(event)">
+                              <input type="submit" class="reageer-button ng-scope" value="Reply">
+                            </form>
+                          </div>
+                        </section>
+                        <script>
+                          function doReplyPendingDup(e) {{
+                            e.preventDefault();
+                            fetch('/api/respond', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
+                            }}).then(() => {{
+                              document.getElementById('react-host').outerHTML =
+                                '<div class="warning-message ng-scope">' +
+                                '<span class="icon-br_uitroepteken"></span>' +
+                                '<span class="message ng-scope" ng-translate="error_winkel-reactie-dubbel">' +
+                                'Responding is not possible because you cannot respond to the same property twice' +
+                                '</span></div>';
+                            }});
+                            return false;
+                          }}
+                        </script>
+                        """
                     elif state in ("missing_button", "force_missing_while_logged_in"):
                         controls = '<section id="object-details-reageren"><h2>Reply</h2><p>Closed for replies.</p></section>'
                     elif state == "disabled":
@@ -403,7 +474,9 @@ class MockPlazaServer:
                               headers: {{'Content-Type': 'application/json'}},
                               body: JSON.stringify({{slug: {slug_js}}})
                             }}).then(() => {{
-                              document.querySelector('#object-details-reageren form').outerHTML = '<button>Delete response</button>';
+                              document.querySelector('#object-details-reageren form').outerHTML =
+                                '<form name="reactForm" onsubmit="return doDeleteComment(event)">' +
+                                '<input type="submit" class="reageer-button ng-scope" value="Delete comment"></form>';
                               document.getElementById('popup-host').innerHTML =
                                 '<div role="dialog" id="reminder-dialog">Reminder <button onclick="deleteResp()">Delete response</button></div>';
                               window.addEventListener('keydown', (ev) => {{
@@ -412,6 +485,15 @@ class MockPlazaServer:
                                   if (d) d.remove();
                                 }}
                               }});
+                            }});
+                            return false;
+                          }}
+                          function doDeleteComment(e) {{
+                            e.preventDefault();
+                            fetch('/api/delete_comment', {{
+                              method: 'POST',
+                              headers: {{'Content-Type': 'application/json'}},
+                              body: JSON.stringify({{slug: {slug_js}}})
                             }});
                             return false;
                           }}
@@ -453,6 +535,11 @@ class MockPlazaServer:
                         outer.respond_posts.append(raw)
                     self._send_json(200, {"ok": True})
                     return
+                if self.path == "/api/delete_comment":
+                    with outer.lock:
+                        outer.delete_comment_clicks.append(raw)
+                    self._send_json(200, {"ok": True})
+                    return
                 if self.path == "/api/jump":
                     with outer.lock:
                         outer.jump_clicks.append(raw)
@@ -478,6 +565,7 @@ class MockPlazaServer:
             self.requests = []
             self.opened_slugs = []
             self.respond_posts = []
+            self.delete_comment_clicks = []
             self.jump_clicks = []
             self.logged_out_reply_clicks = []
             self.login_attempts = []
@@ -617,6 +705,7 @@ class PlazaMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     await browser.close()
         self.assertTrue(ok)
         self.assertEqual(self.server.respond_posts, [])
+        self.assertEqual(self.server.delete_comment_clicks, [])
 
     async def test_invalid_credentials_raises_login_error(self):
         orig_wait = pm.wait_for_auth_settled
@@ -940,6 +1029,134 @@ class PlazaMonitorIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     await pm._safe_close_context(ctx)
             finally:
                 await browser.close()
+
+    async def test_delete_comment_reageer_button_is_never_clicked_and_marks_already_responded(self):
+        self.server.listings = [
+            {
+                "slug": "6001-delete-comment",
+                "title": "Delete Comment Listing",
+                "state": "already_replied_delete_comment",
+            },
+            {
+                "slug": "6002-unknown-delete",
+                "title": "Unknown Delete Wording",
+                "state": "already_replied_unknown_delete_wording",
+            },
+        ]
+
+        with mock.patch.object(pm, "notify", new=mock.AsyncMock(return_value=True)) as notify_mock:
+            async with pm.async_playwright() as pw:
+                browser = await pm.launch_browser(pw)
+                try:
+                    ok = await pm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(self.server.delete_comment_clicks, [])
+        self.assertEqual(self.server.respond_posts, [])
+        notify_mock.assert_not_called()
+
+        base_detail = f"http://127.0.0.1:{self.server.port}/en/availables-places/living-place/details"
+        for slug in ("6001-delete-comment", "6002-unknown-delete"):
+            key = pm.hashlib.sha256(f"{base_detail}/{slug}".encode()).hexdigest()
+            self.assertEqual(pm.get_offer(key)["status"], "already_responded")
+            self.assertEqual(pm.get_offer(key)["attempts"], 0)
+
+    async def test_reply_confirmed_by_pending_duplicate_banner_and_preexisting_duplicate_skipped(self):
+        self.server.listings = [
+            {
+                "slug": "7001-reply-pending-dup",
+                "title": "Reply Then Pending Dup",
+                "state": "reply_then_pending_duplicate_banner",
+            },
+            {
+                "slug": "7002-preexisting-pending-dup",
+                "title": "Already Pending Dup",
+                "state": "already_pending_duplicate_banner",
+            },
+        ]
+        messages = []
+
+        async def rec_notify(msg):
+            messages.append(msg)
+            return True
+
+        with mock.patch.object(pm, "notify", side_effect=rec_notify):
+            async with pm.async_playwright() as pw:
+                browser = await pm.launch_browser(pw)
+                try:
+                    ok = await pm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(len(self.server.respond_posts), 1)
+        self.assertIn("7001-reply-pending-dup", self.server.respond_posts[0])
+        self.assertEqual(self.server.jump_clicks, [])
+        self.assertEqual(self.server.delete_comment_clicks, [])
+        self.assertEqual(len(messages), 2)
+        self.assertIn("New matching listing", messages[0])
+        self.assertIn("✅ Responded:", messages[1])
+        self.assertEqual(list(pm.DEBUG_DIR.glob("*")) if pm.DEBUG_DIR.exists() else [], [])
+
+        base_detail = f"http://127.0.0.1:{self.server.port}/en/availables-places/living-place/details"
+        key1 = pm.hashlib.sha256(f"{base_detail}/7001-reply-pending-dup".encode()).hexdigest()
+        key2 = pm.hashlib.sha256(f"{base_detail}/7002-preexisting-pending-dup".encode()).hexdigest()
+        self.assertEqual(pm.get_offer(key1)["status"], "responded")
+        self.assertEqual(pm.get_offer(key2)["status"], "already_responded")
+
+    async def test_cannot_respond_warning_notifies_once_for_manual_action_without_error(self):
+        self.server.listings = [
+            {
+                "slug": "8001-max-responses-warning",
+                "title": "Max Responses Warning €1029",
+                "state": "blocked_max_responses_warning",
+            }
+        ]
+        messages = []
+
+        async def rec_notify(msg):
+            messages.append(msg)
+            return True
+
+        with mock.patch.object(pm, "notify", side_effect=rec_notify):
+            async with pm.async_playwright() as pw:
+                browser = await pm.launch_browser(pw)
+                try:
+                    ok = await pm.run(browser)
+                finally:
+                    await browser.close()
+
+        self.assertTrue(ok)
+        self.assertEqual(self.server.respond_posts, [])
+        self.assertEqual(self.server.jump_clicks, [])
+        self.assertEqual(len(messages), 1)
+        self.assertIn("manual action needed", messages[0])
+        self.assertIn("Max Responses Warning €1029", messages[0])
+        self.assertIn("8001-max-responses-warning", messages[0])
+        self.assertIn("maximum number of responses", messages[0])
+        self.assertNotIn("No Reply button found", messages[0])
+        self.assertEqual(list(pm.DEBUG_DIR.glob("*")) if pm.DEBUG_DIR.exists() else [], [])
+
+        url = f"http://127.0.0.1:{self.server.port}/en/availables-places/living-place/details/8001-max-responses-warning"
+        key = pm.hashlib.sha256(url.encode()).hexdigest()
+        row = pm.get_offer(key)
+        self.assertEqual(row["status"], "blocked_cannot_respond")
+        self.assertEqual(row["notified"], 1)
+        self.assertEqual(row["attempts"], 0)
+
+        # Second scan skips it with 0 notifications.
+        messages.clear()
+        with mock.patch.object(pm, "notify", side_effect=rec_notify):
+            async with pm.async_playwright() as pw:
+                browser = await pm.launch_browser(pw)
+                try:
+                    ok = await pm.run(browser)
+                finally:
+                    await browser.close()
+        self.assertTrue(ok)
+        self.assertEqual(messages, [])
 
 
 if __name__ == "__main__":
